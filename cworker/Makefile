@@ -43,7 +43,7 @@ endif
 SQLITE_DEFS := -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_FTS3 -DSQLITE_ENABLE_FTS3_PARENTHESIS \
 	-DSQLITE_ENABLE_FTS4 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_GEOPOLY \
 	-DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_PERCENTILE -DSQLITE_ENABLE_DBSTAT_VTAB \
-	-DSQLITE_DQS=3
+	-DSQLITE_DQS=3 -DSQLITE_ENABLE_PREUPDATE_HOOK
 
 DEFS :=
 ifeq ($(SQLITE),system)
@@ -57,13 +57,16 @@ SQLITE_LIB := -lsqlite3
 SQLITE_DEP :=
 else
 SQLITE_INC := -I$(SQLITE_DIR)
+# scope.c checks every row a scoped write changes (sqlite3_preupdate_hook);
+# a system SQLite may lack the hook, and scoped writes are then refused.
+DEFS += -DSQLITE_ENABLE_PREUPDATE_HOOK
 SQLITE_OBJ := $(BUILD)/sqlite3.o
 SQLITE_LIB :=
 SQLITE_DEP := $(SQLITE_DIR)/sqlite3.h
 endif
 
 SRC := src/worker.c src/codec.c src/sqlutil.c src/schema.c
-HDR := src/codec.h src/sqlutil.h src/errnames.h src/export.c
+HDR := src/codec.h src/sqlutil.h src/errnames.h src/export.c src/scope.c
 OBJ := $(patsubst src/%.c,$(BUILD)/%.o,$(SRC))
 BIN := $(BUILD)/dblayer-cworker
 

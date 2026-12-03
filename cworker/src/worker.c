@@ -328,6 +328,7 @@ struct conn {
     int nexpired;
     char *path;
     int busy_ms;
+    struct sc_names *names; /* scope.c: the tables this connection sees */
 };
 
 struct job {
@@ -768,6 +769,9 @@ static int step_ok(int rc) { return rc == SQLITE_ROW || rc == SQLITE_DONE; }
 /* -- execute ------------------------------------------------------------------ */
 
 static void recover_hot_journal(conn *wc);
+static void tx_text(const val *v, char *buf, size_t n);
+
+#include "scope.c"
 
 typedef struct {
     int has_tl, has_mr, has_mb;
@@ -784,7 +788,7 @@ static limits get_limits(const val *m) {
 
 /* SqliteConnection._execute: writes the result map into w. */
 static int run_execute(job *j, conn *wc, const val *sqlv, const val *params, limits lim, wbuf *w,
-                       err_t *e, int recover) {
+                       err_t *e, int recover, scope_t *sc) {
     const char *sql = sqlv && sqlv->t == V_STR ? sqlv->u.s.p : "";
     size_t n = sqlv && sqlv->t == V_STR ? sqlv->u.s.n : 0;
     int kw = leading_keyword(sql, n);
@@ -810,7 +814,11 @@ again:;
         return -1;
     }
     w_map_open(w);
-    if (prepare(wc, sqlv, &st, e) < 0 || bind_params(wc, st, params, 0, e) < 0)
+    /* From before the statement is compiled until it is finalized: SQLite
+     * asks again when it re-prepares, and for what virtual tables run. */
+    if (scope_begin(wc, sc, e) < 0)
+        goto fail;
+    if (prepare(wc, sqlv, &st, e) < 0 || scope_unseen(sc, st) || bind_params(wc, st, params, 0, e) < 0)
         goto fail;
     if (st) {
         rc = sqlite3_step(st);
@@ -878,7 +886,17 @@ again:;
         rowcount = sqlite3_changes64(db);
         lastrowid = sqlite3_last_insert_rowid(db);
     }
+    if (sc && sc->ndenied) {
+        /* A row change the scope does not allow (the statement is undone
+         * below), or a statement that got this far although the
+         * authorizer refused it: either way it is not answered. */
+        err_set(e, "QueryError", "SQLITE_AUTH", "not authorized");
+        goto fail;
+    }
     sqlite3_finalize(st);
+    st = NULL;
+    if (scope_end(wc, sc, 0, e) < 0)
+        goto fail;
     limit_remove(wc);
     stmt_leave(j);
     if (is_insert && sqlite3_last_insert_rowid(db) == LASTROWID_SENTINEL)
@@ -899,10 +917,15 @@ again:;
     return 0;
 fail:
     sqlite3_finalize(st);
+    scope_end(wc, sc, 1, NULL);
     limit_remove(wc);
     stmt_leave(j);
     if (is_insert && sqlite3_last_insert_rowid(db) == LASTROWID_SENTINEL)
         sqlite3_set_last_insert_rowid(db, rowid_before);
+    if (sc && sc->ndenied) {
+        scope_error(sc, e);
+        return -1;
+    }
     if (recover && !retried && !wc->write && e->sqlite_ext == SQLITE_READONLY_ROLLBACK) {
         /* _execute_recovering: a hot journal left by a killed writer. */
         retried = 1;
@@ -1322,6 +1345,7 @@ static void close_conn(conn *wc) {
     if (conn_in_tx(wc))
         sqlite3_exec(wc->db, "ROLLBACK", NULL, NULL, NULL);
     sqlite3_close_v2(wc->db);
+    sc_names_free(wc->names);
     free(wc->path);
     free(wc);
 }
@@ -1340,6 +1364,13 @@ static int h_execute(job *j, conn *wc, wbuf *w, err_t *e) {
     if (check_tx(j, wc, e) < 0)
         return -1;
     limits lim = get_limits(&j->msg);
+    scope_t scope, *sc = NULL;
+    const val *sv = field(j, "scope");
+    if (sv && sv->t != V_NIL) {
+        if (scope_parse(j, wc, sv, &scope, e) < 0)
+            return -1;
+        sc = &scope;
+    }
     if (lim.has_tl) {
         pthread_mutex_lock(&g_mu);
         j->backstop_ns = mono_ns() + lim.tl * 1000000LL + 5000000LL;
@@ -1348,7 +1379,7 @@ static int h_execute(job *j, conn *wc, wbuf *w, err_t *e) {
     }
     reply_begin(w, j);
     w_cstr(w, "result");
-    int rc = run_execute(j, wc, field(j, "sql"), field(j, "params"), lim, w, e, 1);
+    int rc = run_execute(j, wc, field(j, "sql"), field(j, "params"), lim, w, e, 1, sc);
     pthread_mutex_lock(&g_mu);
     j->backstop_ns = 0;
     pthread_mutex_unlock(&g_mu);
@@ -1369,6 +1400,13 @@ static int h_batch(job *j, conn *wc, wbuf *w, err_t *e) {
         e->builtin = 1;
         return -1;
     }
+    scope_t scope, *sc = NULL;
+    const val *sv = field(j, "scope");
+    if (sv && sv->t != V_NIL) {
+        if (scope_parse(j, wc, sv, &scope, e) < 0)
+            return -1;
+        sc = &scope;
+    }
     reply_begin(w, j);
     w_cstr(w, "result");
     w_array(w, (uint32_t)stmts->u.a.n);
@@ -1379,10 +1417,72 @@ static int h_batch(job *j, conn *wc, wbuf *w, err_t *e) {
             e->builtin = 1;
             return -1;
         }
-        if (run_execute(j, wc, &pair->u.a.v[0], &pair->u.a.v[1], lim, w, e, 0) < 0)
+        if (run_execute(j, wc, &pair->u.a.v[0], &pair->u.a.v[1], lim, w, e, 0, sc) < 0)
             return -1;
     }
     w_end(w);
+    reply_in_tx(w, wc);
+    return 0;
+}
+
+/* What a statement would touch, from SQLite's authorizer: the statement is
+ * compiled, never run. Statements a virtual table prepares only while it
+ * runs (pragma_table_info's PRAGMA, FTS5's shadow tables) are not seen
+ * here; a scope still covers them when the statement is executed. */
+static int h_analyze(job *j, conn *wc, wbuf *w, err_t *e) {
+    if (check_tx(j, wc, e) < 0)
+        return -1;
+    const val *sqlv = field(j, "sql");
+    sqlite3_stmt *st = NULL;
+    an_rec rec = {0};
+    if (stmt_enter(j, e) < 0)
+        return -1;
+    /* Once without the authorizer: a virtual table module reads its own
+     * tables the first time a connection uses it, which would make the
+     * answer depend on the connection's history. */
+    if (prepare(wc, sqlv, &st, e) < 0) {
+        stmt_leave(j);
+        return -1;
+    }
+    sqlite3_finalize(st);
+    st = NULL;
+    sqlite3_set_authorizer(wc->db, an_auth, &rec);
+    int rc = prepare(wc, sqlv, &st, e);
+    sqlite3_set_authorizer(wc->db, NULL, NULL);
+    int readonly = st ? sqlite3_stmt_readonly(st) : 1;
+    sqlite3_finalize(st);
+    stmt_leave(j);
+    if (rec.overflow) {
+        an_free(&rec);
+        err_set(e, "ResourceLimitExceeded", NULL, "statement touches more than %d objects", AN_MAX_OPS);
+        return -1;
+    }
+    if (rc < 0) {
+        an_free(&rec);
+        return -1;
+    }
+    reply_begin(w, j);
+    w_cstr(w, "result");
+    w_map(w, 2);
+    w_cstr(w, "readonly");
+    w_bool(w, readonly);
+    w_cstr(w, "operations");
+    w_array(w, (uint32_t)rec.n);
+    for (size_t i = 0; i < rec.n; i++) {
+        char buf[32];
+        w_array(w, 5);
+        w_cstr(w, an_action_name(rec.v[i].action, buf, sizeof buf));
+        for (int k = 0; k < 4; k++) {
+            if (rec.v[i].a[k])
+                w_str_lossy(w, rec.v[i].a[k], strlen(rec.v[i].a[k]));
+            else
+                w_nil(w);
+        }
+        w_end(w);
+    }
+    w_end(w);
+    w_end(w);
+    an_free(&rec);
     reply_in_tx(w, wc);
     return 0;
 }
@@ -2018,7 +2118,8 @@ static void wbuf_error(wbuf *w, err_t *e) {
 
 static int is_conn_type(const val *type) {
     static const char *const CONN_TYPES[] = {"close", "execute", "execute_many", "batch", "stream", "begin",
-                                             "commit", "rollback", "op", "schema", "schema_version", "export"};
+                                             "commit", "rollback", "op", "schema", "schema_version", "export",
+                                             "analyze"};
     for (size_t i = 0; i < sizeof CONN_TYPES / sizeof CONN_TYPES[0]; i++)
         if (val_is_str(type, CONN_TYPES[i]))
             return 1;
@@ -2067,7 +2168,15 @@ static void run_job(job *j) {
     conn *wc = conn_for(j, &e);
     if (wc == NULL)
         goto done;
+    const val *scope_field = field(j, "scope");
+    if (scope_field && scope_field->t != V_NIL && !val_is_str(type, "execute") && !val_is_str(type, "batch")) {
+        /* Never run a request that asked to be restricted without the
+         * restriction. */
+        err_set(&e, "NotSupported", NULL, "scope is supported for execute and batch only");
+        goto done;
+    }
     if (val_is_str(type, "close")) rc = h_close(j, wc, w, &e);
+    else if (val_is_str(type, "analyze")) rc = h_analyze(j, wc, w, &e);
     else if (val_is_str(type, "execute")) rc = h_execute(j, wc, w, &e);
     else if (val_is_str(type, "execute_many")) rc = h_execute_many(j, wc, w, &e);
     else if (val_is_str(type, "batch")) rc = h_batch(j, wc, w, &e);
@@ -2243,6 +2352,7 @@ static void hello(const val *msg) {
     w_cstr(&w, "rlimit_as"); w_bool(&w, g_rlimit_as);
     w_cstr(&w, "ops"); w_bool(&w, 0);
     w_cstr(&w, "export"); export_hello(&w);
+    w_cstr(&w, "scope"); w_int(&w, 1); /* scope.c: the scope format this worker enforces */
     if (g_multi) {
         /* Requests for different connections run concurrently, so the
          * parent may have many in flight (one per connection). */

@@ -17,6 +17,7 @@ from .errors import (
     IntegrityError,
     NestedWriteError,
     NotSupported,
+    ScopeDenied,
     ParameterError,
     QueryError,
     QueryInterrupted,
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
     from .core.registry import Registry, RegistryStats
     from .core.results import Column, Results, Row, WriteResult
     from .core.transactions import Transaction
+    from .scope import Analysis, Scope
 
 _LAZY = {
     "Database": ".core.database",
@@ -48,6 +50,8 @@ _LAZY = {
     "Results": ".core.results",
     "Row": ".core.results",
     "WriteResult": ".core.results",
+    "Scope": ".scope",
+    "Analysis": ".scope",
 }
 
 
@@ -89,6 +93,9 @@ __all__ = [
     "NestedWriteError",
     "WorkerCrashed",
     "NotSupported",
+    "ScopeDenied",
+    "Scope",
+    "Analysis",
     "DatabaseClosed",
     "SchemaChanged",
 ]

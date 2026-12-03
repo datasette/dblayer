@@ -23,6 +23,7 @@ __all__ = [
     "DatabaseClosed",
     "SchemaChanged",
     "UnknownDatabase",
+    "ScopeDenied",
 ]
 
 
@@ -44,6 +45,11 @@ class QueryError(DblayerError):
 
 class IntegrityError(QueryError):
     """A constraint was violated."""
+
+
+class ScopeDenied(QueryError):
+    """A statement run with a ``Scope`` tried something the scope does not
+    allow. The message names the first thing refused (``read secrets``)."""
 
 
 class ParameterError(QueryError):

@@ -391,6 +391,10 @@ class Server:
         handler = getattr(self, "do_" + name, None)
         if handler is None or (job.type == "_debug" and not self.debug):
             raise QueryError(f"unknown message type {job.type!r}", "PROTOCOL")
+        if job.msg.get("scope") is not None:
+            # dblayer.scope: only the C worker enforces one. Running the
+            # statement without it would be running it unrestricted.
+            raise NotSupported("the Python worker cannot enforce a scope")
         if name in ("open", "sleep", "debug"):
             return await handler(job)
         if name in ("more", "close_stream"):
@@ -631,6 +635,9 @@ class Server:
     async def do_schema(self, job: Job, wc: Conn) -> dict[str, Any]:
         self.check_tx(wc, job.msg.get("tx"))
         return self.reply_for(wc, {"result": schema_to_wire(await wc.conn.schema())})
+
+    async def do_analyze(self, job: Job, wc: Conn) -> dict[str, Any]:
+        raise NotSupported("the Python worker cannot analyze statements (dblayer.scope needs the C worker)")
 
     async def do_schema_version(self, job: Job, wc: Conn) -> dict[str, Any]:
         self.check_tx(wc, job.msg.get("tx"))

@@ -97,7 +97,7 @@ so a statement can never silently run outside its transaction.
 | `hello` | `protocol`, `codecs`, `max_frame_bytes` | `hello` with `codec`, `protocol`, `sqlite_version`, `python`, `pid`, `rlimit_as`; optionally `implementation` (`"c"`) and `ops` (`false`: `op` is not supported, the parent runs named operations itself) |
 | `open` | `path`, `mode` (`read`/`write`), `engine` (`module:callable`, default `dblayer.worker.engines:sqlite`), `config` (engine keyword arguments: for SQLite `init`, `sql_limits`, `memory_limit_mb`, `immutable`, `create`, `busy_timeout`) | `ok` with `conn` |
 | `close` | `conn` | `ok`; the connection is rolled back and closed (shared placement) |
-| `execute` | `sql`, `params`, `time_limit_ms`, `max_rows`, `max_result_bytes`, `tx` | `result`: `columns`, `rows`, `truncated`, `rowcount`, `last_pk` (defaults left out) |
+| `execute` | `sql`, `params`, `time_limit_ms`, `max_rows`, `max_result_bytes`, `tx`, `scope` (see "Scoped SQL") | `result`: `columns`, `rows`, `truncated`, `rowcount`, `last_pk` (defaults left out) |
 | `execute_many` | `sql`, `params_seq`, `tx` | `result`: `rowcount` |
 | `batch` | `statements` (`[[sql, params], ...]`), `time_limit_ms`, `max_rows`, `tx` | `result`: one result per statement |
 | `stream` | `sql`, `params`, `chunk_rows`, `credit`, `time_limit_ms`, `max_result_bytes`, `tx` | up to `credit` frames `{"id", "rows"}` (the first also has `columns`), then the worker pauses with its cursor open; `{"id", "end": true}` when done |
@@ -108,6 +108,7 @@ so a statement can never silently run outside its transaction.
 | `op` | `name`, `args` (as `normalise_args` produces them), `tx` | `result`: `rowcount`, `table_created`, `columns_added` |
 | `schema` | `tx` | `result`: the whole schema (`version`, `tables`, `views`, `triggers`) |
 | `schema_version` | `tx` | `result`: the version token |
+| `analyze` (C worker only) | `sql`, `tx` | `result`: `readonly`, `operations` (`[[action, arg1, arg2, schema, source], ...]`); see "Scoped SQL" |
 | `cancel` | `target` (a request id) | none; the target replies with a `QueryInterrupted` error (a running statement is interrupted; a queued request is not run). Cancelling a paused stream closes its cursor and the stream replies `{"end": true, "cancelled": true}`. |
 | `sleep` | none | `ok`; the worker closes every connection and exits |
 | `expired` (notice, worker to parent) | `conn`, `tx`; no `id` | sent when the worker rolled a transaction back at its deadline |
@@ -367,6 +368,55 @@ delivered stay delivered. The export runs on the connection's own
 statement machinery (time limit through the progress handler, a read
 connection opened read-only), and a statement that is not read-only is
 refused before it steps.
+
+## Scoped SQL (C worker only, prototype)
+
+A worker whose `hello` says `"scope": 1` can run a statement so that it
+touches only the tables a *scope* names (`dblayer/scope.py`,
+`cworker/src/scope.c`). `execute` and `batch` take
+
+```json
+{"scope": {"read": ["dogs"], "insert": [], "update": [], "delete": [], "schema": true}}
+```
+
+Every key is optional and the scope denies by default. For the life of the
+statement (compile, run, finalize) the connection has a SQLite authorizer
+that allows:
+
+| Action | Allowed when |
+| --- | --- |
+| read of a table or view | it is in `read`, in schema `main` |
+| read of a shadow table | its virtual table is in `read` (what an FTS query does while it runs) |
+| read of `sqlite_master`, read-only introspection pragmas | `schema` is true (the default) |
+| `json_each`, `json_tree`, `generate_series`, `pragma_<introspection>` | no table of that name exists |
+| a name that is no table in any schema, with no column used (`count(*)` over a CTE) | always |
+| insert, update, delete | the table is in that list, in schema `main`; and again for every row the statement changes (below) |
+| SQL functions | always, except `load_extension` |
+| everything else (DDL, `ATTACH`, transaction control, other pragmas, temp and attached objects, action codes this worker does not know) | never |
+
+The authorizer is asked about the statement, not about what it does:
+`INSERT OR REPLACE` and `UPDATE OR REPLACE` delete the rows in their way
+and SQLite reports only the insert or update. So a scope with write lists
+also registers `sqlite3_preupdate_hook`, which is called for every row
+inserted, updated or deleted by whatever route (REPLACE, a trigger, a
+foreign key action), and runs the statement inside a savepoint. A row
+change outside the lists rolls the whole statement back. `insert` alone
+can therefore never remove or overwrite a row. The worker is built with
+`SQLITE_ENABLE_PREUPDATE_HOOK`; a build without it (a system SQLite)
+refuses any scope that has write lists.
+
+A refused statement fails with a `ScopeDenied` error (`code`
+`SQLITE_AUTH`) naming the first thing refused. Fail-closed rules: an
+unknown key inside `scope` is a `PROTOCOL` error; `scope` on any other
+request type is `NotSupported`; a connection with attached databases is
+`NotSupported`; the parent sends `scope` only to a worker whose `hello`
+claims the same scope version, and the Python worker refuses the field.
+
+`analyze` compiles a statement under a recording authorizer, without
+running it, and returns what SQLite asked about. A parent that cannot
+afford to send every table an actor may see uses it to find the handful a
+statement touches, checks those, and sends them back as the `scope`. The
+scope is enforced regardless of what `analyze` reported.
 
 ## Limits, kills and deadlines
 

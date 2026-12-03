@@ -104,6 +104,7 @@ MESSAGE_TYPES: dict[str, str] = {
     "op": "request",
     "schema": "request",
     "schema_version": "request",
+    "analyze": "request",
     "cancel": "control",
     "sleep": "request",
     "expired": "notice",

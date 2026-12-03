@@ -88,12 +88,14 @@ from ..errors import (
     QueryInterrupted,
     ResourceLimitExceeded,
     SchemaChanged,
+    ScopeDenied,
     TableNotFound,
     TransactionClosed,
     TransactionExpired,
     WorkerCrashed,
     WriteConflict,
 )
+from ..scope import SCOPE_VERSION, Analysis, Scope
 from ..worker.protocol import (
     DEFAULT_MAX_FRAME_BYTES,
     PROTOCOL_VERSION,
@@ -142,6 +144,7 @@ _EXCEPTIONS: dict[str, type[DblayerError]] = {
         NotSupported,
         DatabaseClosed,
         SchemaChanged,
+        ScopeDenied,
     )
 }
 _BUILTINS: dict[str, type[Exception]] = {
@@ -1188,8 +1191,11 @@ class WorkerConnection:
         time_limit_ms: int | None,
         max_rows: int | None,
         max_result_bytes: int | None = None,
+        scope: Scope | None = None,
     ) -> Results:
         msg: dict[str, Any] = {"type": "execute", "sql": sql}
+        if scope is not None:
+            msg["scope"] = self._scope_field(scope)
         if params:
             msg["params"] = params if isinstance(params, (dict, list)) else (
                 dict(params) if isinstance(params, Mapping) else list(params)
@@ -1202,6 +1208,23 @@ class WorkerConnection:
             msg["max_result_bytes"] = max_result_bytes
         reply = await self._call(self._tx_field(msg), limit_ms=time_limit_ms)
         return results_from_wire(reply["result"])
+
+    def _scope_field(self, scope: Scope) -> dict[str, Any]:
+        """The ``scope`` to send, or ``NotSupported``. A worker that does not
+        know the field would ignore it and run the statement unrestricted,
+        so it is only ever sent to one whose ``hello`` claims this version
+        of the format."""
+        if self._proc.hello.get("scope") != SCOPE_VERSION:
+            raise NotSupported("this worker cannot enforce a scope (it needs the C worker, built from cworker/)")
+        return scope.to_wire()
+
+    async def analyze(self, sql: str) -> Analysis:
+        """What ``sql`` would touch, from the engine's authorizer; the
+        statement is compiled, not run."""
+        if self._proc.hello.get("scope") != SCOPE_VERSION:
+            raise NotSupported("this worker cannot analyze statements (it needs the C worker, built from cworker/)")
+        reply = await self._call(self._tx_field({"type": "analyze", "sql": sql}))
+        return Analysis.from_wire(reply["result"])
 
     async def execute_batch(
         self,

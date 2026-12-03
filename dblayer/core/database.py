@@ -11,7 +11,8 @@ from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Mapping, Se
 from typing import Any
 
 from ..backends.base import Backend, Capabilities, Dialect
-from ..errors import DatabaseClosed, NestedWriteError
+from ..errors import DatabaseClosed, NestedWriteError, NotSupported
+from ..scope import Analysis, Scope
 from .api import IntrospectionMixin, OperationsMixin
 from .common import DEFAULT, Opt, map_errors, pick, spawn
 from .export import DEFAULT_CHUNK_BYTES, ExportStream, make_export
@@ -59,6 +60,17 @@ class RowStream:
 
     async def __aexit__(self, *exc: object) -> None:
         await self.aclose()
+
+
+def _scope_kwargs(conn: Any, scope: "Scope | None") -> dict[str, Any]:
+    """``scope=`` for a connection that can enforce one. A connection that
+    cannot must refuse: passing nothing would run the statement with no
+    restriction at all."""
+    if scope is None:
+        return {}
+    if not hasattr(conn, "_scope_field"):
+        raise NotSupported("this backend cannot enforce a scope")
+    return {"scope": scope}
 
 
 class Database(IntrospectionMixin, OperationsMixin):
@@ -449,8 +461,12 @@ class Database(IntrospectionMixin, OperationsMixin):
         time_limit_ms: Opt[int] = DEFAULT,
         max_rows: Opt[int] = DEFAULT,
         max_result_bytes: Opt[int] = DEFAULT,
+        scope: Scope | None = None,
     ) -> Results:
-        """One read, on a read-only connection."""
+        """One read, on a read-only connection. With ``scope`` (see
+        ``dblayer.scope``), the statement can touch only the tables the
+        scope names; a backend that cannot enforce that raises
+        ``NotSupported`` rather than run it unrestricted."""
         self._check_open()
         native_sql, native_params = self._native(sql, params)
         with map_errors(self._backend):
@@ -462,7 +478,19 @@ class Database(IntrospectionMixin, OperationsMixin):
                     time_limit_ms=pick(time_limit_ms, self.time_limit_ms),
                     max_rows=pick(max_rows, self.max_rows),
                     max_result_bytes=pick(max_result_bytes, self.max_result_bytes),
+                    **_scope_kwargs(conn, scope),
                 )
+
+    async def analyze(self, sql: str) -> Analysis:
+        """What ``sql`` would touch, without running it (``dblayer.scope``)."""
+        self._check_open()
+        with map_errors(self._backend):
+            async with (await self._use_pool()).connection(write=False) as conn:
+                analyze = getattr(conn, "analyze", None)
+                if analyze is None:
+                    raise NotSupported("this backend cannot analyze statements")
+                with map_errors(self._backend):
+                    return await analyze(sql)
 
     def stream(
         self,
@@ -594,6 +622,7 @@ class Database(IntrospectionMixin, OperationsMixin):
         *,
         returning_limit: Opt[int] = DEFAULT,
         time_limit_ms: Opt[int] = DEFAULT,
+        scope: Scope | None = None,
     ) -> WriteResult:
         """One write in its own transaction (an autocommit statement), on the
         database's single write connection. Writes are serialised per
@@ -612,6 +641,7 @@ class Database(IntrospectionMixin, OperationsMixin):
                         native_params,
                         time_limit_ms=pick(time_limit_ms, self.time_limit_ms),
                         max_rows=pick(returning_limit, self.returning_limit),
+                        **_scope_kwargs(conn, scope),
                     )
         finally:
             # Invalidate before the caller hears back, success or not.
